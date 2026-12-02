@@ -9,9 +9,14 @@ import * as z from "zod/v4";
 import { ZCodeObserver } from "./observer/zcode-observer.js";
 import { runWaitCli, WAIT_HELP_TEXT } from "./cli/wait.js";
 import { buildContinuePrompt, buildTaskPrompt } from "./prompts/task-prompt.js";
-import { updateDesktopTaskStatusSafe } from "./runtime/desktop-index.js";
-import { isVerifiedProcessAlive, killVerifiedProcessTree } from "./runtime/process-identity.js";
-import { discoverZCodeRuntime, resolveDataRoot, resolveZCodeDataPaths } from "./runtime/zcode-discovery.js";
+import {
+  ensureDesktopProject,
+  ensureDesktopProjectSafe,
+  listDesktopProjects,
+  updateDesktopTaskStatusSafe,
+} from "./runtime/desktop-index.js";
+import { isVerifiedProcessAlive, isZCodeDesktopRunning, killVerifiedProcessTree } from "./runtime/process-identity.js";
+import { discoverZCodeRuntime, normalizeFsPath, resolveDataRoot, resolveZCodeDataPaths } from "./runtime/zcode-discovery.js";
 import { probeZCodeModels, resolveModelTarget } from "./runtime/zcode-rpc.js";
 import { StateDb } from "./store/state-db.js";
 import type { ModelSelection, TaskPackageInput, ZCodeRuntimePaths } from "./types.js";
@@ -20,14 +25,17 @@ const SERVER_NAME = "zcode-worker-mcp";
 const SERVER_VERSION = "0.1.0";
 
 const SERVER_INSTRUCTIONS = [
-  "zcode-worker-mcp orchestrates local ZCode sessions with detached workers, per-task model selection, and unified observability across ZCode Desktop, CLI, and MCP.",
+  "zcode-worker-mcp orchestrates local ZCode sessions with detached workers, automatic ZCode Desktop project binding, per-task model selection, and unified observability across ZCode Desktop, CLI, and MCP.",
   "Built-in orchestration rules:",
-  "1. Dispatch & isolation: Only one active task may run per execution directory; specify distinct `worktree_path` values for concurrent tasks on one repository, and include explicit `allowed_paths`, `forbidden_paths`, `acceptance_criteria`, and `test_commands`.",
-  "2. Model selection: Call `zcode_models` when unsure of available providers, `model_id`, or `reasoning_level`. Passing `model` on `zcode_start`/`zcode_continue` applies only to that session without overwriting workspace defaults.",
-  "3. Default waiting (`wait` notification, zero polling tokens): After `zcode_start` or `zcode_continue`, prefer launching `zcode-worker-mcp wait <task_id> --timeout <sec>` as a background shell command and ending your turn until notified (streams compact progress & 60s liveness heartbeats to stderr, OS desktop toast enabled by default, pure JSON on stdout; supports `--quiet` and `--no-notify`), instead of looping `zcode_watch_session`.",
-  "4. Periodic inspection (opt-in or fallback): Use `zcode_watch_session` (<=25s) and `zcode_inspect_session` (optionally via a lightweight watcher subagent or schedule) when periodic progress updates are desired or background shell execution is unavailable.",
-  "5. Unified sessions & handoff: Query `zcode_list_sessions` and `zcode_inspect_session` by either `task_id` or `session_id` (covering MCP, ZCode Desktop, and CLI). Pass `resume_session_id` to `zcode_start` to attach directly to an existing Desktop/CLI session.",
-  "6. Interactions, cancellation & verification: For `waiting_input`, check `pending_interactions` and call `zcode_reply` only within explicit user authorization (ask the user when uncertain), then resume waiting. Cancel safely with `zcode_cancel`. After `completed`, independently verify diffs/allowed paths and build/test commands before accepting the result.",
+  "1. Project-first lookup & auto-creation: Use `zcode_list_projects` to check whether a ZCode Project exists for a repository (do not infer project existence from `zcode_list_sessions`). `zcode_start` defaults to `ensure_project: true`, which automatically reuses or creates the local ZCode Project for `workspace` and binds the session to it.",
+  "2. Directory creation boundary: `zcode_start` requires `workspace` to exist on disk so path typos never silently create stray folders. If a target project directory does not exist yet, confirm the path/intent with the user first, then call `zcode_create_project` with `create_directory: true` (or create the directory first) before calling `zcode_start`.",
+  "3. Desktop UI refresh notice: Whenever `zcode_create_project` or `zcode_start` returns `project.status === 'created'` with `desktop_restart_recommended: true`, tell the user the created project name/path and note that if ZCode Desktop is currently open, restarting ZCode Desktop refreshes its project sidebar.",
+  "4. Dispatch & isolation: Only one active task may run per execution directory; specify distinct `worktree_path` values for concurrent tasks on one repository, and include explicit `allowed_paths`, `forbidden_paths`, `acceptance_criteria`, and `test_commands`.",
+  "5. Model selection: Call `zcode_models` when unsure of available providers, `model_id`, or `reasoning_level`. Passing `model` on `zcode_start`/`zcode_continue` applies only to that session without overwriting workspace defaults.",
+  "6. Default waiting (`wait` notification, zero polling tokens): After `zcode_start` or `zcode_continue`, prefer launching `zcode-worker-mcp wait <task_id> --timeout <sec>` as a background shell command and ending your turn until notified (streams compact progress & 60s liveness heartbeats to stderr, OS desktop toast enabled by default, pure JSON on stdout; supports `--quiet` and `--no-notify`), instead of looping `zcode_watch_session`.",
+  "7. Periodic inspection (opt-in or fallback): Use `zcode_watch_session` (<=25s) and `zcode_inspect_session` (optionally via a lightweight watcher subagent or schedule) when periodic progress updates are desired or background shell execution is unavailable.",
+  "8. Unified sessions & handoff: Query `zcode_list_sessions` (filterable by `workspace` or `project_id`) and `zcode_inspect_session` by either `task_id` or `session_id` (covering MCP, ZCode Desktop, and CLI). Pass `resume_session_id` to `zcode_start` to attach directly to an existing Desktop/CLI session.",
+  "9. Interactions, cancellation & verification: For `waiting_input`, check `pending_interactions` and call `zcode_reply` only within explicit user authorization (ask the user when uncertain), then resume waiting. Cancel safely with `zcode_cancel`. After `completed`, independently verify diffs/allowed paths and build/test commands before accepting the result.",
 ].join("\n");
 
 const ModelSchema = z.strictObject({
@@ -61,7 +69,11 @@ function errResult(code: string, message: string, details?: Record<string, unkno
 function assertExistingDirectory(dirPath: string, label: string): string {
   const resolved = path.resolve(dirPath);
   if (!existsSync(resolved)) {
-    throw new Error(`INVALID_${label.toUpperCase()}: path does not exist: "${resolved}".`);
+    const hint =
+      label === "workspace"
+        ? " Verify the path or confirm with the user and call zcode_create_project with create_directory=true first."
+        : "";
+    throw new Error(`INVALID_${label.toUpperCase()}: path does not exist: "${resolved}".${hint}`);
   }
   const st = statSync(resolved);
   if (!st.isDirectory()) {
@@ -101,6 +113,21 @@ async function resolveRequestedModel(
 ): Promise<{ providerId: string; modelId: string; reasoningLevel?: string }> {
   const catalog = await probeZCodeModels(runtime, execDir, signal);
   return resolveModelTarget(catalog.models, requested);
+}
+
+function buildProjectRefreshNote(
+  status: "created" | "existing",
+  name: string,
+  rootPath: string,
+  desktopRunning: boolean,
+): string {
+  if (status === "existing") {
+    return `Bound to existing ZCode project "${name}" (${rootPath}).`;
+  }
+  if (desktopRunning) {
+    return `Created ZCode project "${name}" (${rootPath}) in tasks-index.sqlite. ZCode Desktop is currently running; restart ZCode Desktop to refresh its project sidebar.`;
+  }
+  return `Created ZCode project "${name}" (${rootPath}) in tasks-index.sqlite.`;
 }
 
 function buildInteractionAnswer(
@@ -184,12 +211,19 @@ function createServer(): McpServer {
     async () => {
       try {
         const runtime = discoverZCodeRuntime();
-        const active = await observer.listSessions({ active_only: true, limit: 20 });
+        const [active, desktopRunning] = await Promise.all([
+          observer.listSessions({ active_only: true, limit: 20 }),
+          isZCodeDesktopRunning(),
+        ]);
+        const projectList = listDesktopProjects(runtime.tasksIndexPath);
         return okResult({
           ok: true,
           server: { name: SERVER_NAME, version: SERVER_VERSION, node_version: process.version },
           data_root: dataRoot,
           state_db_path: stateDb.dbPath,
+          desktop_running: desktopRunning,
+          projects_schema_ready: projectList.schema_ready,
+          projects_count: projectList.projects.length,
           runtime: {
             node_executable: runtime.nodeExecutable,
             install_dir: runtime.installDir,
@@ -240,11 +274,114 @@ function createServer(): McpServer {
   );
 
   server.registerTool(
+    "zcode_list_projects",
+    {
+      title: "List ZCode Desktop Projects",
+      description:
+        "List registered local projects from ZCode Desktop's tasks-index.sqlite (with root paths and task counts). Use this—not zcode_list_sessions—to check whether a ZCode project already exists.",
+      inputSchema: z.strictObject({
+        workspace: z.string().min(1).optional().describe("Optional workspace path filter (matches normalized project root paths)."),
+        include_deleted: z.boolean().default(false).describe("Include projects marked deleted in ZCode Desktop."),
+      }),
+      annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
+    },
+    async (args) => {
+      try {
+        const paths = resolveZCodeDataPaths();
+        const [result, desktopRunning] = await Promise.all([
+          Promise.resolve(
+            listDesktopProjects(paths.tasksIndexPath, {
+              ...(args.workspace ? { workspace: args.workspace } : {}),
+              include_deleted: args.include_deleted,
+            }),
+          ),
+          isZCodeDesktopRunning(),
+        ]);
+        return okResult({
+          ok: true,
+          tasks_index_exists: existsSync(paths.tasksIndexPath),
+          schema_ready: result.schema_ready,
+          desktop_running: desktopRunning,
+          count: result.projects.length,
+          projects: result.projects,
+        });
+      } catch (err) {
+        return errResult("LIST_PROJECTS_FAILED", err instanceof Error ? err.message : String(err));
+      }
+    },
+  );
+
+  server.registerTool(
+    "zcode_create_project",
+    {
+      title: "Create or Reuse a ZCode Desktop Project",
+      description:
+        "Ensure a local ZCode Project exists in ZCode Desktop's tasks-index.sqlite for a workspace directory (idempotent: reuses an existing project if the normalized root path already matches). Refuses to create a missing disk directory unless create_directory=true.",
+      inputSchema: z.strictObject({
+        workspace: z.string().min(1).describe("Absolute path to the project root directory."),
+        name: z.string().min(1).optional().describe("Optional display name for a newly created project (defaults to folder basename)."),
+        create_directory: z
+          .boolean()
+          .default(false)
+          .describe("When true, create the local workspace directory on disk if it does not exist yet (confirm path with user first)."),
+        adopt_orphan_tasks: z
+          .boolean()
+          .default(true)
+          .describe("Attach unassigned (project_id IS NULL) local tasks in the same workspace to this project."),
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async (args) => {
+      try {
+        const resolvedRoot = path.resolve(args.workspace);
+        let directoryCreated = false;
+        if (!existsSync(resolvedRoot)) {
+          if (!args.create_directory) {
+            return errResult(
+              "DIRECTORY_NOT_FOUND",
+              `Workspace directory does not exist: "${resolvedRoot}". Confirm the path with the user, then pass create_directory=true or create the folder first.`,
+            );
+          }
+          mkdirSync(resolvedRoot, { recursive: true });
+          directoryCreated = true;
+        } else if (!statSync(resolvedRoot).isDirectory()) {
+          return errResult("INVALID_WORKSPACE", `Path exists but is not a directory: "${resolvedRoot}".`);
+        }
+
+        const paths = resolveZCodeDataPaths();
+        const ensured = ensureDesktopProject(paths.tasksIndexPath, {
+          workspaceRoot: resolvedRoot,
+          ...(args.name ? { name: args.name } : {}),
+          adoptOrphanTasks: args.adopt_orphan_tasks,
+        });
+        const desktopRunning = await isZCodeDesktopRunning();
+        const restartRecommended = ensured.status === "created" && desktopRunning;
+
+        return okResult({
+          ok: true,
+          created: ensured.status === "created",
+          status: ensured.status,
+          directory_created: directoryCreated,
+          project: ensured,
+          desktop_running: desktopRunning,
+          desktop_restart_recommended: restartRecommended,
+          note: buildProjectRefreshNote(ensured.status, ensured.name, ensured.root_path, desktopRunning),
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const colonIdx = msg.indexOf(":");
+        const code = colonIdx > 0 && /^[A-Z0-9_]+$/.test(msg.slice(0, colonIdx)) ? msg.slice(0, colonIdx) : "CREATE_PROJECT_FAILED";
+        return errResult(code, msg);
+      }
+    },
+  );
+
+  server.registerTool(
     "zcode_start",
     {
       title: "Start (or Resume) a Detached ZCode Worker Task",
       description:
-        "Dispatch a structured coding or analysis task to a detached ZCode worker that survives MCP restarts. Supports per-task model/provider/reasoning selection and optional resume_session_id.",
+        "Dispatch a structured coding or analysis task to a detached ZCode worker that survives MCP restarts. Automatically reuses or creates the ZCode Desktop Project for workspace by default (ensure_project=true).",
       inputSchema: z.strictObject({
         task_id: z
           .string()
@@ -252,8 +389,17 @@ function createServer(): McpServer {
           .max(128)
           .regex(/^[A-Za-z0-9._-]+$/, "task_id may only contain letters, numbers, '.', '_' and '-'.")
           .describe("Unique managed task identifier (letters, numbers, '.', '_' and '-')."),
-        workspace: z.string().min(1).describe("Absolute path to the project repository root."),
+        workspace: z.string().min(1).describe("Absolute path to the project repository root (must already exist on disk)."),
         worktree_path: z.string().min(1).optional().describe("Optional isolated git worktree execution path when running concurrent tasks on one repository."),
+        ensure_project: z
+          .boolean()
+          .default(true)
+          .describe("Automatically reuse or create a ZCode Desktop Project for workspace and bind this task to it (default true)."),
+        project_name: z
+          .string()
+          .min(1)
+          .optional()
+          .describe("Optional project display name used only if a new ZCode Desktop Project is created for workspace."),
         mode: ModeSchema.default("yolo").describe("ZCode execution mode: yolo, build, edit, plan, or guarded."),
         model: ModelSchema.optional().describe("Optional per-session model override; omit to use ZCode's current default."),
         resume_session_id: z.string().min(1).optional().describe("Optional existing ZCode session ID (e.g. sess_...) to resume instead of creating a brand new session."),
@@ -284,6 +430,8 @@ function createServer(): McpServer {
           task_id: args.task_id,
           workspace: workspaceDir,
           ...(args.worktree_path ? { worktree_path: execDir } : {}),
+          ensure_project: args.ensure_project,
+          ...(args.project_name ? { project_name: args.project_name } : {}),
           mode: args.mode,
           ...(resolvedModel
             ? {
@@ -311,6 +459,54 @@ function createServer(): McpServer {
         const promptText = buildTaskPrompt(taskInput);
         const task = await stateDb.createTask(taskInput, promptText);
 
+        let projectSummary: Record<string, unknown>;
+        if (!args.ensure_project) {
+          projectSummary = {
+            status: "skipped",
+            project_id: null,
+            name: null,
+            root_path: workspaceDir,
+            desktop_restart_recommended: false,
+            note: "Project auto-binding skipped because ensure_project=false.",
+          };
+        } else {
+          const ensured = ensureDesktopProjectSafe(runtime.tasksIndexPath, {
+            workspaceRoot: workspaceDir,
+            ...(args.project_name ? { name: args.project_name } : {}),
+          });
+          if (ensured.ok) {
+            stateDb.setProjectId(task.task_id, ensured.result.project_id);
+            const desktopRunning = ensured.result.status === "created" ? await isZCodeDesktopRunning() : false;
+            const restartRecommended = ensured.result.status === "created" && desktopRunning;
+            projectSummary = {
+              status: ensured.result.status,
+              project_id: ensured.result.project_id,
+              name: ensured.result.name,
+              root_path: ensured.result.root_path,
+              adopted_orphan_tasks: ensured.result.adopted_orphan_tasks,
+              ...(ensured.result.status === "created" ? { desktop_running: desktopRunning } : {}),
+              desktop_restart_recommended: restartRecommended,
+              note: buildProjectRefreshNote(
+                ensured.result.status,
+                ensured.result.name,
+                ensured.result.root_path,
+                desktopRunning,
+              ),
+            };
+          } else {
+            projectSummary = {
+              status: "unavailable",
+              project_id: null,
+              name: null,
+              root_path: workspaceDir,
+              code: ensured.code,
+              reason: ensured.reason,
+              desktop_restart_recommended: false,
+              note: "Task will still execute, but automatic ZCode Desktop project registration was skipped.",
+            };
+          }
+        }
+
         let workerPid: number;
         try {
           workerPid = spawnDetachedWorker(dataRoot, task.task_id);
@@ -334,6 +530,7 @@ function createServer(): McpServer {
             model_id: task.model_id,
             reasoning_level: task.reasoning_level,
           },
+          project: projectSummary,
           session_id: task.session_id,
           worker_pid: workerPid,
           log_path: path.join(dataRoot, "logs", `${task.task_id}.log`),
@@ -435,6 +632,7 @@ function createServer(): McpServer {
         limit: z.number().int().min(1).max(100).default(20).describe("Maximum sessions to return per page (1..100, default 20)."),
         offset: z.number().int().min(0).default(0).describe("Number of sessions to skip for pagination (default 0)."),
         workspace: z.string().min(1).optional().describe("Optional workspace directory filter."),
+        project_id: z.string().min(1).optional().describe("Optional ZCode Desktop project_id filter (from zcode_list_projects)."),
         active_only: z.boolean().default(false).describe("When true, return only queued, running, or waiting_input sessions."),
         include_deleted: z.boolean().default(false).describe("Include sessions marked deleted in ZCode SQLite."),
       }),
@@ -628,11 +826,15 @@ function createServer(): McpServer {
         stateDb.finishFailed(task_id, "cancelled_by_caller", reason, "cancelled");
         if (reconciled.session_id) {
           const paths = resolveZCodeDataPaths();
+          const isWorktree = normalizeFsPath(reconciled.execution_dir) !== normalizeFsPath(reconciled.workspace);
           updateDesktopTaskStatusSafe(
             {
               databasePath: paths.tasksIndexPath,
               workspaceKey: reconciled.workspace,
-              workspacePath: reconciled.execution_dir,
+              workspacePath: reconciled.workspace,
+              rootPath: reconciled.execution_dir,
+              worktreeRoot: isWorktree ? reconciled.execution_dir : null,
+              projectId: reconciled.project_id,
               sessionId: reconciled.session_id,
               taskId: reconciled.task_id,
               title: reconciled.task_id,

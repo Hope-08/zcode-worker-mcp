@@ -2,7 +2,7 @@ import path from "node:path";
 import { extractAgentReport } from "./prompts/task-prompt.js";
 import { registerDesktopTaskSafe, updateDesktopTaskStatusSafe, type DesktopIndexSyncEntry } from "./runtime/desktop-index.js";
 import { getProcessStartTicks } from "./runtime/process-identity.js";
-import { discoverZCodeRuntime } from "./runtime/zcode-discovery.js";
+import { discoverZCodeRuntime, normalizeFsPath } from "./runtime/zcode-discovery.js";
 import { extractCatalogFromSnapshot, resolveModelTarget, ZCodeRpcClient } from "./runtime/zcode-rpc.js";
 import { StateDb } from "./store/state-db.js";
 import type { TaskPackageInput } from "./types.js";
@@ -189,10 +189,14 @@ async function main(): Promise<void> {
       reasoningLevel: selectedReasoning,
     });
 
+    const isWorktree = normalizeFsPath(execDir) !== normalizeFsPath(workspaceRoot);
     desktopEntry = {
       databasePath: runtime.tasksIndexPath,
       workspaceKey: workspaceRoot,
-      workspacePath: execDir,
+      workspacePath: workspaceRoot,
+      rootPath: execDir,
+      worktreeRoot: isWorktree ? execDir : null,
+      projectId: task.project_id,
       sessionId,
       taskId: task.task_id,
       title: task.task_id,

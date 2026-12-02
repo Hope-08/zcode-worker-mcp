@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
+import { listDesktopProjects, type DesktopProjectInfo } from "../runtime/desktop-index.js";
 import { isPidAlive } from "../runtime/process-identity.js";
 import { normalizeFsPath, resolveZCodeDataPaths } from "../runtime/zcode-discovery.js";
 import type { StateDb } from "../store/state-db.js";
@@ -16,6 +17,7 @@ const TERMINAL_STATES = new Set([
 interface DesktopTaskMeta {
   task_id: string;
   session_id: string | null;
+  project_id: string | null;
   title: string | null;
   task_status: string | null;
   workspace_path: string | null;
@@ -39,6 +41,8 @@ interface ParsedModelInfo {
 export interface SessionSummary {
   session_id: string | null;
   task_id: string | null;
+  project_id: string | null;
+  project_name: string | null;
   title: string | null;
   directory: string | null;
   source: "worker_mcp" | "zcode_desktop" | "zcode_cli";
@@ -63,6 +67,8 @@ export interface InspectSessionResult {
   found: boolean;
   session_id: string | null;
   task_id: string | null;
+  project_id: string | null;
+  project_name: string | null;
   effective_state: string;
   diagnosis: string;
   task: {
@@ -98,6 +104,7 @@ export interface InspectSessionResult {
   } | null;
   desktop_task: {
     task_id: string;
+    project_id: string | null;
     title: string | null;
     task_status: string | null;
     mode: string | null;
@@ -143,6 +150,7 @@ export interface ListSessionsOptions {
   limit?: number;
   offset?: number;
   workspace?: string;
+  project_id?: string;
   active_only?: boolean;
   include_deleted?: boolean;
 }
@@ -216,9 +224,15 @@ function loadDesktopTasksBySession(tasksIndexPath: string): Map<string, DesktopT
   const db = openReadOnlySqlite(tasksIndexPath);
   if (!db) return map;
   try {
+    const cols = new Set(
+      (db.prepare("PRAGMA table_info(tasks)").all() as Array<{ name?: unknown }>)
+        .map((c) => c.name)
+        .filter((n): n is string => typeof n === "string"),
+    );
+    const projectCol = cols.has("project_id") ? "project_id," : "";
     const rows = db
       .prepare(`
-        SELECT task_id, title, task_status, workspace_path, mode, model, provider,
+        SELECT task_id, ${projectCol} title, task_status, workspace_path, mode, model, provider,
                created_at, updated_at, meta_json, cli_last_outcome, deleted
         FROM tasks
       `)
@@ -231,6 +245,7 @@ function loadDesktopTasksBySession(tasksIndexPath: string): Map<string, DesktopT
       const entry: DesktopTaskMeta = {
         task_id: String(row["task_id"] ?? ""),
         session_id: sessionId,
+        project_id: typeof row["project_id"] === "string" ? row["project_id"] : null,
         title: typeof row["title"] === "string" ? row["title"] : null,
         task_status: typeof row["task_status"] === "string" ? row["task_status"] : null,
         workspace_path: typeof row["workspace_path"] === "string" ? row["workspace_path"] : null,
@@ -250,6 +265,43 @@ function loadDesktopTasksBySession(tasksIndexPath: string): Map<string, DesktopT
     db.close();
   }
   return map;
+}
+
+function buildProjectResolver(tasksIndexPath: string): {
+  resolve: (
+    projectIdHint: string | null | undefined,
+    dirHint: string | null | undefined,
+  ) => { project_id: string | null; project_name: string | null };
+} {
+  const byId = new Map<string, DesktopProjectInfo>();
+  const byNormRoot = new Map<string, DesktopProjectInfo>();
+  try {
+    const { projects } = listDesktopProjects(tasksIndexPath, { include_deleted: true });
+    for (const p of projects) {
+      byId.set(p.project_id, p);
+      if (p.deleted) continue;
+      for (const root of p.roots) {
+        const norm = normalizeFsPath(root);
+        if (!byNormRoot.has(norm)) byNormRoot.set(norm, p);
+      }
+    }
+  } catch {
+    // Degrade gracefully when desktop index is unavailable or locked.
+  }
+
+  return {
+    resolve(projectIdHint, dirHint) {
+      if (projectIdHint) {
+        const hit = byId.get(projectIdHint);
+        return { project_id: projectIdHint, project_name: hit?.name ?? null };
+      }
+      if (dirHint) {
+        const hit = byNormRoot.get(normalizeFsPath(dirHint));
+        if (hit) return { project_id: hit.project_id, project_name: hit.name };
+      }
+      return { project_id: null, project_name: null };
+    },
+  };
 }
 
 function parseSessionMessagesModel(cliDb: DatabaseSync, sessionId: string): ParsedModelInfo {
@@ -432,6 +484,7 @@ export class ZCodeObserver {
     const limit = Math.max(1, Math.min(100, options.limit ?? 20));
     const offset = Math.max(0, options.offset ?? 0);
     const workspaceFilter = options.workspace ? normalizeFsPath(options.workspace) : null;
+    const projectFilter = options.project_id ?? null;
     const includeDeleted = options.include_deleted ?? false;
     const activeOnly = options.active_only ?? false;
 
@@ -453,12 +506,17 @@ export class ZCodeObserver {
 
     const paths = resolveZCodeDataPaths();
     const desktopMap = loadDesktopTasksBySession(paths.tasksIndexPath);
+    const projectResolver = buildProjectResolver(paths.tasksIndexPath);
     const cliDb = openReadOnlySqlite(paths.cliDbPath);
 
     const summaries: SessionSummary[] = [];
 
     for (const t of unattachedTasks) {
       if (workspaceFilter && normalizeFsPath(t.execution_dir) !== workspaceFilter && normalizeFsPath(t.workspace) !== workspaceFilter) {
+        continue;
+      }
+      const resolvedProject = projectResolver.resolve(t.project_id, t.workspace);
+      if (projectFilter && resolvedProject.project_id !== projectFilter) {
         continue;
       }
       const pending = this.#stateDb.listPendingInteractions(t.task_id);
@@ -479,6 +537,8 @@ export class ZCodeObserver {
       summaries.push({
         session_id: null,
         task_id: t.task_id,
+        project_id: resolvedProject.project_id,
+        project_name: resolvedProject.project_name,
         title: t.task_id,
         directory: t.execution_dir,
         source: "worker_mcp",
@@ -530,6 +590,12 @@ export class ZCodeObserver {
 
           const desktop = desktopMap.get(sessionId) ?? null;
           if (!includeDeleted && desktop && desktop.deleted === 1) continue;
+
+          const resolvedProject = projectResolver.resolve(
+            desktop?.project_id ?? task?.project_id,
+            task?.workspace ?? (directory || null),
+          );
+          if (projectFilter && resolvedProject.project_id !== projectFilter) continue;
 
           const presencePid = typeof row["presence_pid"] === "number" ? row["presence_pid"] : null;
           const presencePidAlive = Boolean(presencePid && isPidAlive(presencePid));
@@ -585,6 +651,8 @@ export class ZCodeObserver {
           summaries.push({
             session_id: sessionId,
             task_id: task?.task_id ?? desktop?.task_id ?? null,
+            project_id: resolvedProject.project_id,
+            project_name: resolvedProject.project_name,
             title: desktop?.title ?? (typeof row["title"] === "string" ? row["title"] : null),
             directory: directory || task?.execution_dir || null,
             source: task ? "worker_mcp" : desktop ? "zcode_desktop" : "zcode_cli",
@@ -656,6 +724,7 @@ export class ZCodeObserver {
 
     const paths = resolveZCodeDataPaths();
     const desktopMap = loadDesktopTasksBySession(paths.tasksIndexPath);
+    const projectResolver = buildProjectResolver(paths.tasksIndexPath);
     const cliDb = openReadOnlySqlite(paths.cliDbPath);
 
     let sessionRow: Record<string, unknown> | null = null;
@@ -777,6 +846,8 @@ export class ZCodeObserver {
         found: false,
         session_id: sessionId,
         task_id: options.task_id ?? null,
+        project_id: null,
+        project_name: null,
         effective_state: "not_found",
         diagnosis: "No matching task in state DB and no matching session in ZCode CLI DB.",
         task: null,
@@ -808,10 +879,18 @@ export class ZCodeObserver {
       idleSeconds,
     });
 
+    const sessionDir = typeof sessionRow?.["directory"] === "string" ? sessionRow["directory"] : null;
+    const resolvedProject = projectResolver.resolve(
+      desktop?.project_id ?? task?.project_id,
+      task?.workspace ?? sessionDir,
+    );
+
     const rawInspect: InspectSessionResult = {
       found: true,
       session_id: sessionId,
       task_id: task?.task_id ?? desktop?.task_id ?? null,
+      project_id: resolvedProject.project_id,
+      project_name: resolvedProject.project_name,
       effective_state,
       diagnosis,
       task: task
@@ -852,6 +931,7 @@ export class ZCodeObserver {
       desktop_task: desktop
         ? {
             task_id: desktop.task_id,
+            project_id: desktop.project_id,
             title: desktop.title,
             task_status: desktop.task_status,
             mode: desktop.mode,

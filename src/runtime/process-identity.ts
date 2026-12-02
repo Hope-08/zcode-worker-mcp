@@ -43,6 +43,23 @@ export async function getProcessStartTicks(pid: number): Promise<string | null> 
   }
 }
 
+export async function isZCodeDesktopRunning(): Promise<boolean> {
+  try {
+    if (process.platform === "win32") {
+      const { stdout } = await execFileAsync(
+        "tasklist.exe",
+        ["/FI", "IMAGENAME eq ZCode.exe", "/FO", "CSV", "/NH"],
+        { timeout: 2000, windowsHide: true },
+      );
+      return stdout.toLowerCase().includes('"zcode.exe"');
+    }
+    const { stdout } = await execFileAsync("pgrep", ["-f", "ZCode"], { timeout: 2000 });
+    return stdout.trim().length > 0;
+  } catch {
+    return false;
+  }
+}
+
 export async function isVerifiedProcessAlive(
   pid: number | null | undefined,
   expectedStartTicks: string | null | undefined,

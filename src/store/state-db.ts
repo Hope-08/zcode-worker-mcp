@@ -28,6 +28,7 @@ export class StateDb {
         provider_id TEXT,
         model_id TEXT,
         reasoning_level TEXT,
+        project_id TEXT,
         session_id TEXT,
         worker_pid INTEGER,
         worker_start_ticks TEXT,
@@ -60,6 +61,14 @@ export class StateDb {
       );
       CREATE INDEX IF NOT EXISTS idx_interactions_task_status ON interactions(task_id, status);
     `);
+    const taskCols = new Set(
+      (this.#db.prepare("PRAGMA table_info(tasks)").all() as Array<{ name?: unknown }>)
+        .map((c) => c.name)
+        .filter((n): n is string => typeof n === "string"),
+    );
+    if (!taskCols.has("project_id")) {
+      this.#db.exec("ALTER TABLE tasks ADD COLUMN project_id TEXT");
+    }
   }
 
   close(): void {
@@ -117,7 +126,11 @@ export class StateDb {
     return this.getTask(task.task_id)!;
   }
 
-  async createTask(input: TaskPackageInput, promptText: string): Promise<TaskRecord> {
+  async createTask(
+    input: TaskPackageInput,
+    promptText: string,
+    projectId: string | null = null,
+  ): Promise<TaskRecord> {
     if (this.getTask(input.task_id)) {
       throw new Error(`TASK_ALREADY_EXISTS: task_id "${input.task_id}" already exists. Use zcode_continue to resume or pick a new task_id.`);
     }
@@ -137,9 +150,9 @@ export class StateDb {
       .prepare(`
         INSERT INTO tasks (
           task_id, status, workspace, execution_dir, normalized_exec_dir,
-          mode, provider_id, model_id, reasoning_level, session_id,
+          mode, provider_id, model_id, reasoning_level, project_id, session_id,
           attempt, task_json, prompt_text, created_at, updated_at
-        ) VALUES (?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+        ) VALUES (?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
       `)
       .run(
         input.task_id,
@@ -150,6 +163,7 @@ export class StateDb {
         input.model?.provider_id ?? null,
         input.model?.model_id ?? null,
         input.model?.reasoning_level ?? null,
+        projectId,
         input.resume_session_id ?? null,
         JSON.stringify(input),
         promptText,
@@ -283,6 +297,11 @@ export class StateDb {
   setStatus(taskId: string, status: TaskStatus): void {
     const now = new Date().toISOString();
     this.#db.prepare("UPDATE tasks SET status = ?, updated_at = ? WHERE task_id = ?").run(status, now, taskId);
+  }
+
+  setProjectId(taskId: string, projectId: string): void {
+    const now = new Date().toISOString();
+    this.#db.prepare("UPDATE tasks SET project_id = ?, updated_at = ? WHERE task_id = ?").run(projectId, now, taskId);
   }
 
   finishCompleted(

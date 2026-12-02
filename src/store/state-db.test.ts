@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, it } from "node:test";
 import { CHARACTER_LIMIT, ZCodeObserver } from "../observer/zcode-observer.js";
 import { getProcessStartTicks } from "../runtime/process-identity.js";
@@ -146,6 +147,68 @@ describe("StateDb and ZCodeObserver", () => {
         signal: ac.signal,
       });
       assert.ok(watched.waited_ms < 2000, `Expected early abort, waited ${watched.waited_ms}ms`);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("migrates legacy state.sqlite without project_id and filters sessions by project_id", async () => {
+    const dataRoot = makeTempDir();
+    const legacyDbPath = path.join(dataRoot, "state.sqlite");
+    const legacy = new DatabaseSync(legacyDbPath);
+    try {
+      legacy.exec(`
+        CREATE TABLE tasks (
+          task_id TEXT PRIMARY KEY,
+          status TEXT NOT NULL,
+          workspace TEXT NOT NULL,
+          execution_dir TEXT NOT NULL,
+          normalized_exec_dir TEXT NOT NULL,
+          mode TEXT NOT NULL,
+          provider_id TEXT,
+          model_id TEXT,
+          reasoning_level TEXT,
+          session_id TEXT,
+          worker_pid INTEGER,
+          worker_start_ticks TEXT,
+          app_server_pid INTEGER,
+          app_server_start_ticks TEXT,
+          attempt INTEGER NOT NULL DEFAULT 1,
+          last_operation_id TEXT,
+          task_json TEXT NOT NULL,
+          prompt_text TEXT NOT NULL,
+          result_text TEXT,
+          report_json TEXT,
+          usage_json TEXT,
+          error_code TEXT,
+          error_message TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          started_at TEXT,
+          finished_at TEXT
+        );
+      `);
+    } finally {
+      legacy.close();
+    }
+
+    const db = new StateDb(dataRoot);
+    try {
+      const t1 = await db.createTask(sampleInput({ task_id: "t-p1", workspace: "D:/Proj1" }), "p1", "proj-1");
+      assert.equal(t1.project_id, "proj-1");
+
+      const t2 = await db.createTask(sampleInput({ task_id: "t-p2", workspace: "D:/Proj2" }), "p2");
+      assert.equal(t2.project_id, null);
+      db.setProjectId("t-p2", "proj-2");
+      assert.equal(db.getTask("t-p2")?.project_id, "proj-2");
+
+      const observer = new ZCodeObserver(db);
+      const filtered = await observer.listSessionsPage({ project_id: "proj-1", limit: 10 });
+      assert.equal(filtered.sessions.some((s) => s.task_id === "t-p1"), true);
+      assert.equal(filtered.sessions.some((s) => s.task_id === "t-p2"), false);
+
+      const inspected = await observer.inspectSession({ task_id: "t-p1" });
+      assert.equal(inspected.project_id, "proj-1");
     } finally {
       db.close();
     }

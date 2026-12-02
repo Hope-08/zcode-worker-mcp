@@ -18,6 +18,8 @@ export interface TaskPackageInput {
   task_id: string;
   workspace: string;
   worktree_path?: string;
+  ensure_project?: boolean;
+  project_name?: string;
   mode: ZCodeMode;
   model?: ModelSelection;
   resume_session_id?: string;
@@ -54,6 +56,7 @@ export interface TaskRecord {
   provider_id: string | null;
   model_id: string | null;
   reasoning_level: string | null;
+  project_id: string | null;
   session_id: string | null;
   worker_pid: number | null;
   worker_start_ticks: string | null;
